@@ -9,8 +9,32 @@ const sendMessageSchema = z.object({
     .trim()
     .min(1, "Message cannot be empty")
     .max(2000, "Message is too long"),
-  clientMessageId: z.string().optional(),
+  clientMessageId: z
+    .string({ invalid_type_error: "Invalid clientMessageId" })
+    .trim()
+    .max(100, "clientMessageId is too long")
+    .optional()
+    .transform((val) => (val === "" ? undefined : val)),
   replyTo: z.string().nullable().optional(),
+});
+
+const sendImageMessageSchema = z.object({
+  content: z
+    .string({ invalid_type_error: "Caption must be a string" })
+    .trim()
+    .max(2000, "Message is too long")
+    .optional()
+    .default(""),
+  clientMessageId: z
+    .string({ invalid_type_error: "Invalid clientMessageId" })
+    .trim()
+    .max(100, "clientMessageId is too long")
+    .optional()
+    .transform((val) => (val === "" ? undefined : val)),
+  replyTo: z
+    .union([z.string().trim(), z.null()])
+    .optional()
+    .transform((val) => (val === "" ? null : val)),
 });
 
 const reactionSchema = z.object({
@@ -24,4 +48,4 @@ const reactionSchema = z.object({
     .max(16, "Emoji is too long"),
 });
 
-module.exports = { sendMessageSchema, reactionSchema };
+module.exports = { sendMessageSchema, sendImageMessageSchema, reactionSchema };

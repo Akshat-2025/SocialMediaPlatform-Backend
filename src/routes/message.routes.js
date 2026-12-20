@@ -5,6 +5,8 @@ const {
   getConversation,
   getMessages,
   sendMessage,
+  sendImageMessage,
+  requireConversationParticipant,
   markConversationRead,
   searchConversations,
   addOrUpdateReaction,
@@ -12,7 +14,12 @@ const {
 } = require("../controllers/message.controller");
 const { protect } = require("../middleware/auth.middleware");
 const validate = require("../middleware/validate.middleware");
-const { sendMessageSchema, reactionSchema } = require("../validations/message.validation");
+const { handleChatImageUpload } = require("../middleware/uploadChatImage.middleware");
+const {
+  sendMessageSchema,
+  sendImageMessageSchema,
+  reactionSchema,
+} = require("../validations/message.validation");
 
 const router = express.Router();
 
@@ -34,6 +41,13 @@ router.post(
   "/conversations/:conversationId/messages",
   validate(sendMessageSchema),
   sendMessage
+);
+router.post(
+  "/conversations/:conversationId/messages/image",
+  requireConversationParticipant,
+  handleChatImageUpload,
+  validate(sendImageMessageSchema),
+  sendImageMessage
 );
 router.patch("/conversations/:conversationId/read", markConversationRead);
 

@@ -223,7 +223,9 @@ const initSocket = (io) => {
     // ── Conversation room management (Phase 2 / 3, unchanged) ───────────
 
     // Join a conversation room — verifies DB membership before joining
-    socket.on("conversation:join", async ({ conversationId } = {}) => {
+    socket.on("conversation:join", async (data) => {
+      if (!data || typeof data !== "object") return;
+      const { conversationId } = data;
       if (!conversationId || !mongoose.Types.ObjectId.isValid(conversationId)) return;
       try {
         const conversation = await Conversation.findOne({
@@ -237,8 +239,10 @@ const initSocket = (io) => {
     });
 
     // Leave a conversation room
-    socket.on("conversation:leave", ({ conversationId } = {}) => {
-      if (conversationId) {
+    socket.on("conversation:leave", (data) => {
+      if (!data || typeof data !== "object") return;
+      const { conversationId } = data;
+      if (typeof conversationId === "string" && conversationId.trim()) {
         socket.leave(`conv:${conversationId}`);
       }
     });
@@ -322,7 +326,7 @@ const initSocket = (io) => {
         if (replyToMessageId) {
           await message.populate({
             path: "replyTo",
-            select: "content sender createdAt",
+            select: "messageType content image sender createdAt",
             populate: { path: "sender", select: "username fullName avatar" },
           });
         }
@@ -657,6 +661,7 @@ const initSocket = (io) => {
         const timerId = setTimeout(() => {
           clearTypingTimer(io, convIdStr, userId, conversation.participants, true);
         }, TYPING_TIMEOUT_MS);
+        timerId.unref?.();
 
         convTimers.set(userId, timerId);
       } catch (_) {}

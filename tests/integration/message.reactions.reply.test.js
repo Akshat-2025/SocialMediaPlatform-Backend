@@ -126,7 +126,7 @@ describe("Phase 6 – HTTP Reply-to-Message", () => {
     );
     expect(savedMessage.populate).toHaveBeenCalledWith({
       path: "replyTo",
-      select: "content sender createdAt",
+      select: "messageType content image sender createdAt",
       populate: { path: "sender", select: "username fullName avatar" },
     });
   });

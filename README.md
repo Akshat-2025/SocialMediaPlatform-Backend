@@ -113,31 +113,56 @@ Notifications are created for `like`, `comment`, and `follow` events (never for 
 your own content) and pushed in real time over Socket.io to `user:<id>` as `notification:new`,
 in addition to being saved for the REST endpoints above.
 
-### Direct messages (all require auth)
+### Direct messages (all require auth via JWT cookie or `Authorization: Bearer <token>`)
 
-| Method | Route                                                  | Description                                |
-|--------|-----------------------------------------------------------|------------------------------------------------|
-| GET    | /api/messages/conversations?page=&limit=                   | List your conversations, most recent first     |
-| POST   | /api/messages/conversations/:userId                        | Get or create the 1:1 conversation with a user |
-| GET    | /api/messages/conversations/:conversationId/messages       | Paginated message history, newest first        |
-| POST   | /api/messages/conversations/:conversationId/messages       | Send a message                                 |
-| PATCH  | /api/messages/conversations/:conversationId/read           | Mark all messages in it as read                |
+| Method | Route                                                                 | Description                                                                 |
+|--------|-----------------------------------------------------------------------|-----------------------------------------------------------------------------|
+| GET    | `/api/messages/conversations?page=&limit=`                            | Paginated inbox (`limit` clamped 1..50), `lastMessage` preview, `unreadCount` |
+| GET    | `/api/messages/conversations/search?q=&page=&limit=`                  | Search conversations by partner username/fullName + `suggestedUsers`        |
+| POST   | `/api/messages/conversations/:userId`                                 | Get or create the 1:1 conversation with `:userId`                           |
+| GET    | `/api/messages/conversations/:conversationId`                         | Get single conversation details + `unreadCount` (participants only)         |
+| GET    | `/api/messages/conversations/:conversationId/messages?page=&limit=`   | Paginated message history (`limit` clamped 1..50), newest first, with `replyTo` and `reactions` |
+| POST   | `/api/messages/conversations/:conversationId/messages`                | Send a text message (`{ content, replyTo?, clientMessageId? }`)             |
+| POST   | `/api/messages/conversations/:conversationId/messages/image`          | Upload an image message (`multipart/form-data`: `image` file + optional `content`, `replyTo`, `clientMessageId`) |
+| PATCH  | `/api/messages/conversations/:conversationId/read`                    | Mark unread messages from partners as delivered & read (`$addToSet`)        |
+| POST   | `/api/messages/conversations/:conversationId/messages/:messageId/reactions` | Add or update caller's emoji reaction (`{ emoji }`, max 16 chars)    |
+| PUT    | `/api/messages/conversations/:conversationId/messages/:messageId/reactions` | Add or update caller's emoji reaction (`{ emoji }`, max 16 chars)    |
+| DELETE | `/api/messages/conversations/:conversationId/messages/:messageId/reactions` | Remove caller's own reaction                                         |
+
+#### Message types, attachments, and responses
+- **Text messages (`messageType: "text"`)**: Require non-empty `content` (trimmed, max 2000 chars); `image` is `null`.
+- **Image messages (`messageType: "image"`)**: Accept a single `image` file (`image/jpeg`, `image/png`, `image/webp`) validated server-side by MIME type, magic-byte inspection (`src/utils/detectMediaType.js`), and size limit (`CHAT_IMAGE_MAX_MB`, default `5` MB). `content` is an optional caption (max 2000 chars). Uploaded to Cloudinary (`social-media/messages/<conversationId>/msg_<uuid>`); `image` stores `{ url, publicId, width, height, format, bytes }`. If DB persistence fails after upload, the newly uploaded Cloudinary asset is deleted.
+- **Idempotency**: Passing an optional `clientMessageId` (max 100 chars) on HTTP text/image sends returns the existing message (`200 OK`) instead of creating duplicates or re-uploading.
+- **Common error responses**: `400` (invalid ObjectId, validation failure, disallowed MIME/magic bytes, oversized file, cross-conversation `replyTo`), `401` (missing/invalid JWT), `403` (not a conversation participant), `404` (conversation/message/reaction not found), `502` (Cloudinary upload failure).
 
 ### Socket.io events
 
-Client connects with the JWT cookie already set (same-origin, `withCredentials: true`); the
-server authenticates the handshake and joins the socket to a `user:<id>` room.
+Client authenticates during handshake via HTTP-only JWT cookie (`JWT_COOKIE_NAME`, default `token`), `socket.handshake.auth.token`, or `Authorization: Bearer <token>`. On connect, each socket joins `user:<userId>` (personal room) and is tracked in the in-memory `onlineUsers` registry. `conversation:join` verifies conversation membership in MongoDB before joining `conv:<conversationId>`.
 
-| Event               | Direction        | Payload                                      |
-|----------------------|-------------------|-------------------------------------------------|
-| `user:online` / `user:offline` | server → all      | `{ userId }`                                |
-| `notification:new`  | server → recipient | a populated `Notification` document           |
-| `message:new`        | server → recipient | `{ conversationId, message }`                 |
-| `message:typing`     | client ↔ server    | client sends `{ conversationId, recipientId }`; server relays `{ conversationId, userId }` to the recipient |
+| Event | Direction | Payload |
+|-------|-----------|---------|
+| `conversation:join` / `conversation:leave` | client → server | `{ conversationId }` |
+| `message:send` | client → server (with ack) | `{ conversationId, content, replyTo? }` → ack `{ success, message }` or `{ success: false, message }` |
+| `message:new` | server → recipients | `{ conversationId, message }` (emitted only after MongoDB save succeeds) |
+| `inbox:update` | server → recipients | `{ conversationId, lastMessageAt }` |
+| `message:delivered` | client → server (with ack) | `{ messageId }` → ack `{ success }` |
+| `message:status` | server → sender | `{ conversationId, messageIds, status: "delivered" \| "read", byUserId }` |
+| `message:react` | client → server (with ack) | `{ conversationId, messageId, emoji }` (empty/null `emoji` removes reaction) |
+| `message:reaction:remove` | client → server (with ack) | `{ conversationId, messageId }` |
+| `message:reaction` | server → participants | `{ conversationId, messageId, reactions, userId, emoji, action }` |
+| `typing:start` / `typing:stop` | client ↔ server | client sends `{ conversationId }`; server relays `{ conversationId, userId }` to partners (`TYPING_TIMEOUT_MS`, default `8000` ms) |
+| `presence:update` | server → online partners | `{ userId, status: "online" \| "offline", lastSeen }` |
+| `notification:new` | server → recipient | populated `Notification` document |
 
-Auth uses httpOnly cookies (see "Auth: access + refresh tokens" above), so the frontend must
-call these with `credentials: "include"` (fetch) or `withCredentials: true` (Axios), and
-`CLIENT_URL` in `.env` must match the frontend origin exactly for CORS + cookies to work.
+Auth uses httpOnly cookies (see "Auth: access + refresh tokens" above) or Bearer tokens, so browser clients should pass `credentials: "include"` / `withCredentials: true` and `CLIENT_URL` in `.env` must match the frontend origin.
+
+### Environment Variables & Messaging Verification
+
+- **Required/Supported Environment Variable Names**: `PORT`, `NODE_ENV`, `CLIENT_URL`, `MONGO_URI`, `JWT_SECRET`, `JWT_EXPIRES_IN`, `JWT_COOKIE_NAME`, `JWT_REFRESH_SECRET`, `JWT_REFRESH_EXPIRES_IN`, `JWT_REFRESH_COOKIE_NAME`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `CHAT_IMAGE_MAX_MB`, `TYPING_TIMEOUT_MS`.
+- **Running Automated Tests**: Run `npm test` inside `SocialMediaBackend`.
+- **Verification Scope**:
+  - *Automated Jest tests (mocked Mongoose models + mocked Cloudinary)* verify auth, conversation membership, validation, presence/typing, delivery/read receipts, reactions, replies, chat image upload/rollback logic, and regression checks.
+  - *Real-service checks (live MongoDB Atlas, live Cloudinary upload/cleanup, live Socket.IO clients)* remain pending until executed against a dedicated test database.
 
 ## Status
 All originally scoped backend modules are built and hardened: **auth (+ refresh tokens),

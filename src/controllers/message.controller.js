@@ -2,11 +2,20 @@ const mongoose = require("mongoose");
 const Conversation = require("../models/Conversation.model");
 const Message = require("../models/Message.model");
 const User = require("../models/User.model");
+const { detectMediaType } = require("../utils/detectMediaType");
+const { uploadChatImage, destroyChatImage } = require("../utils/cloudinaryMessage");
+const {
+  ALLOWED_CHAT_IMAGE_MIME_TYPES,
+  CHAT_IMAGE_MAX_MB,
+  CHAT_IMAGE_MAX_BYTES,
+} = require("../middleware/uploadChatImage.middleware");
 
 const PARTICIPANT_SELECT = "username fullName avatar";
 // Fields exposed in lastMessage preview — includes deliveredTo so clients can
-// derive message status without fetching the full message list.
-const LAST_MSG_SELECT = "content sender createdAt readBy deliveredTo";
+// derive message status without fetching the full message list, and image/type
+// metadata for image message previews.
+const LAST_MSG_SELECT = "messageType content image sender createdAt readBy deliveredTo";
+const REPLY_MSG_SELECT = "messageType content image sender createdAt";
 // Regex-escapes user input so it can't mutate our MongoDB regex
 const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -53,8 +62,8 @@ const getOrCreateConversation = async (req, res, next) => {
 // Returns inbox with participants, lastMessage preview, and per-conversation unread count.
 const getConversations = async (req, res, next) => {
   try {
-    const page = Math.max(parseInt(req.query.page) || 1, 1);
-    const limit = Math.min(parseInt(req.query.limit) || 20, 50);
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 20, 50));
     const skip = (page - 1) * limit;
     const userId = req.user._id;
 
@@ -131,6 +140,91 @@ const loadOwnedConversation = async (req, res) => {
   return conversation;
 };
 
+// Express middleware wrapper so routes (e.g. image upload) can reject invalid
+// conversations or non-participants BEFORE Multer buffers the multipart file.
+const requireConversationParticipant = async (req, res, next) => {
+  try {
+    const conversation = await loadOwnedConversation(req, res);
+    if (!conversation) return;
+    req.conversation = conversation;
+    next();
+  } catch (error) {
+    next(error);
+  }
+};
+
+const resolveReplyTo = async (replyTo, conversationId, res) => {
+  if (!replyTo) return { replyToMessageId: null, errorSent: false };
+
+  if (!mongoose.Types.ObjectId.isValid(replyTo)) {
+    res.status(400).json({ success: false, message: "Invalid reply reference" });
+    return { replyToMessageId: null, errorSent: true };
+  }
+
+  const repliedMessage = await Message.findById(replyTo);
+  if (!repliedMessage) {
+    res.status(404).json({ success: false, message: "Replied-to message not found" });
+    return { replyToMessageId: null, errorSent: true };
+  }
+
+  if (repliedMessage.conversation.toString() !== conversationId.toString()) {
+    res.status(400).json({
+      success: false,
+      message: "Cannot reply to a message from a different conversation",
+    });
+    return { replyToMessageId: null, errorSent: true };
+  }
+
+  return { replyToMessageId: repliedMessage._id, errorSent: false };
+};
+
+const populateMessage = async (message, hasReplyTo) => {
+  await message.populate("sender", PARTICIPANT_SELECT);
+  if (hasReplyTo) {
+    await message.populate({
+      path: "replyTo",
+      select: REPLY_MSG_SELECT,
+      populate: { path: "sender", select: PARTICIPANT_SELECT },
+    });
+  }
+};
+
+const findExistingClientMessage = async (conversationId, senderId, clientMessageId) => {
+  if (!clientMessageId) return null;
+  const existing = await Message.findOne({
+    conversation: conversationId,
+    sender: senderId,
+    clientMessageId,
+  });
+  if (!existing) return null;
+  if (typeof existing.populate === "function") {
+    await populateMessage(existing, Boolean(existing.replyTo));
+    await existing.populate("reactions.user", PARTICIPANT_SELECT);
+  }
+  return existing;
+};
+
+const broadcastNewMessage = (req, conversation, message, senderId) => {
+  const io = req.app.get("io");
+  if (!io) return;
+
+  const payload = {
+    conversationId: conversation._id,
+    message,
+  };
+  const inboxUpdatePayload = {
+    conversationId: conversation._id,
+    lastMessageAt: conversation.lastMessageAt,
+  };
+
+  conversation.participants
+    .filter((id) => id.toString() !== senderId.toString())
+    .forEach((id) => {
+      io.to(`user:${id}`).emit("message:new", payload);
+      io.to(`user:${id}`).emit("inbox:update", inboxUpdatePayload);
+    });
+};
+
 // @route  GET /api/messages/conversations/:conversationId
 // Returns full details of a single conversation (membership required).
 const getConversation = async (req, res, next) => {
@@ -176,7 +270,7 @@ const getMessages = async (req, res, next) => {
         .populate("sender", PARTICIPANT_SELECT)
         .populate({
           path: "replyTo",
-          select: "content sender createdAt",
+          select: REPLY_MSG_SELECT,
           populate: { path: "sender", select: PARTICIPANT_SELECT },
         })
         .populate("reactions.user", PARTICIPANT_SELECT),
@@ -200,32 +294,23 @@ const sendMessage = async (req, res, next) => {
     if (!conversation) return;
 
     const senderId = req.user._id;
-    const { content, replyTo } = req.body;
-    let replyToMessageId = null;
+    const { content, replyTo, clientMessageId } = req.body;
 
-    if (replyTo) {
-      if (!mongoose.Types.ObjectId.isValid(replyTo)) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Invalid reply reference" });
-      }
-
-      const repliedMessage = await Message.findById(replyTo);
-      if (!repliedMessage) {
-        return res
-          .status(404)
-          .json({ success: false, message: "Replied-to message not found" });
-      }
-
-      if (repliedMessage.conversation.toString() !== conversation._id.toString()) {
-        return res.status(400).json({
-          success: false,
-          message: "Cannot reply to a message from a different conversation",
-        });
-      }
-
-      replyToMessageId = repliedMessage._id;
+    const existing = await findExistingClientMessage(
+      conversation._id,
+      senderId,
+      clientMessageId
+    );
+    if (existing) {
+      return res.status(200).json({ success: true, message: existing });
     }
+
+    const { replyToMessageId, errorSent } = await resolveReplyTo(
+      replyTo,
+      conversation._id,
+      res
+    );
+    if (errorSent) return;
 
     const messageData = {
       conversation: conversation._id,
@@ -238,41 +323,185 @@ const sendMessage = async (req, res, next) => {
     if (replyToMessageId) {
       messageData.replyTo = replyToMessageId;
     }
+    if (clientMessageId) {
+      messageData.clientMessageId = clientMessageId;
+    }
 
-    const message = await Message.create(messageData);
+    let message;
+    try {
+      message = await Message.create(messageData);
+    } catch (err) {
+      if (err.code === 11000 && clientMessageId) {
+        const duplicate = await findExistingClientMessage(
+          conversation._id,
+          senderId,
+          clientMessageId
+        );
+        if (duplicate) {
+          return res.status(200).json({ success: true, message: duplicate });
+        }
+      }
+      throw err;
+    }
 
-    conversation.lastMessage = message._id;
-    conversation.lastMessageAt = message.createdAt;
-    await conversation.save();
+    try {
+      conversation.lastMessage = message._id;
+      conversation.lastMessageAt = message.createdAt;
+      await conversation.save();
+    } catch (err) {
+      await Message.deleteOne({ _id: message._id }).catch(() => {});
+      return next(err);
+    }
 
-    await message.populate("sender", PARTICIPANT_SELECT);
-    if (replyToMessageId) {
-      await message.populate({
-        path: "replyTo",
-        select: "content sender createdAt",
-        populate: { path: "sender", select: PARTICIPANT_SELECT },
+    await populateMessage(message, Boolean(replyToMessageId));
+
+    // Push to the other participant(s) in real time
+    broadcastNewMessage(req, conversation, message, senderId);
+
+    res.status(201).json({ success: true, message });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @route  POST /api/messages/conversations/:conversationId/messages/image
+const sendImageMessage = async (req, res, next) => {
+  try {
+    const conversation = req.conversation || (await loadOwnedConversation(req, res));
+    if (!conversation) return;
+
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      return res.status(400).json({ success: false, message: "No image file provided" });
+    }
+
+    if (!ALLOWED_CHAT_IMAGE_MIME_TYPES.includes(req.file.mimetype)) {
+      return res.status(400).json({
+        success: false,
+        message: "Only JPEG, PNG, and WebP images are allowed",
       });
     }
 
-    // Push to the other participant(s) in real time
-    const io = req.app.get("io");
-    if (io) {
-      const payload = {
-        conversationId: conversation._id,
-        message,
-      };
-      const inboxUpdatePayload = {
-        conversationId: conversation._id,
-        lastMessageAt: conversation.lastMessageAt,
-      };
-
-      conversation.participants
-        .filter((id) => id.toString() !== senderId.toString())
-        .forEach((id) => {
-          io.to(`user:${id}`).emit("message:new", payload);
-          io.to(`user:${id}`).emit("inbox:update", inboxUpdatePayload);
-        });
+    if (req.file.buffer.length > CHAT_IMAGE_MAX_BYTES) {
+      return res.status(400).json({
+        success: false,
+        message: `Image exceeds the ${CHAT_IMAGE_MAX_MB}MB limit`,
+      });
     }
+
+    // Real content check via magic bytes — never trust filename or client mimetype alone
+    const detected = detectMediaType(req.file.buffer);
+    if (!detected || detected.mediaType !== "image") {
+      return res.status(400).json({
+        success: false,
+        message: "Unsupported or unrecognized image file",
+      });
+    }
+
+    const senderId = req.user._id;
+    const { content = "", replyTo, clientMessageId } = req.body || {};
+
+    const existing = await findExistingClientMessage(
+      conversation._id,
+      senderId,
+      clientMessageId
+    );
+    if (existing) {
+      return res.status(200).json({ success: true, message: existing });
+    }
+
+    const { replyToMessageId, errorSent } = await resolveReplyTo(
+      replyTo,
+      conversation._id,
+      res
+    );
+    if (errorSent) return;
+
+    let uploadResult;
+    try {
+      uploadResult = await uploadChatImage(req.file.buffer, conversation._id.toString());
+    } catch {
+      return res.status(502).json({
+        success: false,
+        message: "Failed to upload image, please try again",
+      });
+    } finally {
+      // Release reference to the uploaded image buffer once upload completes/fails
+      if (req.file) {
+        req.file.buffer = null;
+      }
+    }
+
+    if (!uploadResult?.secure_url || !uploadResult?.public_id) {
+      if (uploadResult?.public_id) {
+        await destroyChatImage(uploadResult.public_id).catch(() => {});
+      }
+      return res.status(502).json({
+        success: false,
+        message: "Failed to upload image, please try again",
+      });
+    }
+
+    const messageData = {
+      conversation: conversation._id,
+      sender: senderId,
+      messageType: "image",
+      content: typeof content === "string" ? content.trim() : "",
+      image: {
+        url: uploadResult.secure_url,
+        publicId: uploadResult.public_id,
+        width: typeof uploadResult.width === "number" ? uploadResult.width : null,
+        height: typeof uploadResult.height === "number" ? uploadResult.height : null,
+        format: uploadResult.format || detected.format || "",
+        bytes: typeof uploadResult.bytes === "number" ? uploadResult.bytes : req.file.size || null,
+      },
+      readBy: [senderId],
+      deliveredTo: [senderId],
+    };
+    if (replyToMessageId) {
+      messageData.replyTo = replyToMessageId;
+    }
+    if (clientMessageId) {
+      messageData.clientMessageId = clientMessageId;
+    }
+
+    let message;
+    try {
+      message = await Message.create(messageData);
+    } catch (err) {
+      await destroyChatImage(uploadResult.public_id).catch((cleanupErr) => {
+        console.error(`Failed to clean up Cloudinary asset ${uploadResult.public_id}:`, cleanupErr.message);
+      });
+
+      if (err.code === 11000 && clientMessageId) {
+        const duplicate = await findExistingClientMessage(
+          conversation._id,
+          senderId,
+          clientMessageId
+        );
+        if (duplicate) {
+          return res.status(200).json({ success: true, message: duplicate });
+        }
+      }
+
+      return next(err);
+    }
+
+    try {
+      conversation.lastMessage = message._id;
+      conversation.lastMessageAt = message.createdAt;
+      await conversation.save();
+    } catch (err) {
+      await Message.deleteOne({ _id: message._id }).catch(() => {});
+      await destroyChatImage(uploadResult.public_id).catch((cleanupErr) => {
+        console.error(`Failed to clean up Cloudinary asset ${uploadResult.public_id}:`, cleanupErr.message);
+      });
+      return next(err);
+    }
+
+    await populateMessage(message, Boolean(replyToMessageId));
+
+    // Only broadcast after both message persistence and conversation metadata save succeed
+    broadcastNewMessage(req, conversation, message, senderId);
 
     res.status(201).json({ success: true, message });
   } catch (error) {
@@ -348,8 +577,8 @@ const searchConversations = async (req, res, next) => {
       return res.status(400).json({ success: false, message: "Query is too long" });
     }
 
-    const page = Math.max(parseInt(req.query.page) || 1, 1);
-    const limit = Math.min(parseInt(req.query.limit) || 20, 50);
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 20, 50));
     const skip = (page - 1) * limit;
     const userId = req.user._id;
 
@@ -571,6 +800,8 @@ module.exports = {
   getConversation,
   getMessages,
   sendMessage,
+  sendImageMessage,
+  requireConversationParticipant,
   markConversationRead,
   searchConversations,
   addOrUpdateReaction,

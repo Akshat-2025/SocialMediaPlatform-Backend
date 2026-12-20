@@ -9,6 +9,7 @@
 
 const mongoose = require("mongoose");
 
+jest.mock("../../src/config/cloudinary");
 jest.mock("../../src/models/User.model");
 jest.mock("../../src/models/Conversation.model");
 jest.mock("../../src/models/Message.model");

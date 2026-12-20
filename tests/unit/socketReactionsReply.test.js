@@ -125,7 +125,7 @@ describe("Phase 6 – Socket reply-to-message (message:send)", () => {
     );
     expect(createdMessage.populate).toHaveBeenCalledWith({
       path: "replyTo",
-      select: "content sender createdAt",
+      select: "messageType content image sender createdAt",
       populate: { path: "sender", select: "username fullName avatar" },
     });
     expect(ack).toHaveBeenCalledWith(

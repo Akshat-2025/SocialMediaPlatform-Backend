@@ -9,3 +9,4 @@ process.env.CLIENT_URL = "http://localhost:3000";
 process.env.STORY_MAX_IMAGE_MB = "10";
 process.env.STORY_MAX_VIDEO_MB = "50";
 process.env.STORY_MAX_VIDEO_DURATION_SEC = "60";
+process.env.CHAT_IMAGE_MAX_MB = "5";

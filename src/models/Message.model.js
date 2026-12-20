@@ -1,5 +1,35 @@
 const mongoose = require("mongoose");
 
+const messageImageSchema = new mongoose.Schema(
+  {
+    url: {
+      type: String,
+      required: true,
+    },
+    publicId: {
+      type: String,
+      required: true,
+    },
+    width: {
+      type: Number,
+      default: null,
+    },
+    height: {
+      type: Number,
+      default: null,
+    },
+    format: {
+      type: String,
+      default: "",
+    },
+    bytes: {
+      type: Number,
+      default: null,
+    },
+  },
+  { _id: false }
+);
+
 const messageSchema = new mongoose.Schema(
   {
     conversation: {
@@ -12,11 +42,29 @@ const messageSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
+    // Phase 7: distinguish ordinary text messages from image messages
+    messageType: {
+      type: String,
+      enum: ["text", "image"],
+      default: "text",
+    },
     content: {
       type: String,
-      required: true,
       trim: true,
       maxlength: 2000,
+      default: "",
+    },
+    // Phase 7: Cloudinary metadata for image messages; null for text messages
+    image: {
+      type: messageImageSchema,
+      default: null,
+    },
+    // Optional client-supplied idempotency key to prevent duplicate messages on retry
+    clientMessageId: {
+      type: String,
+      trim: true,
+      maxlength: 100,
+      default: undefined,
     },
     readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
     // Phase 5: tracks which participants have received (downloaded) the message.
@@ -56,10 +104,33 @@ const messageSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// Enforce per-type payload invariants:
+// - text messages require non-empty content
+// - image messages require Cloudinary url + publicId (caption content is optional)
+messageSchema.pre("validate", function (next) {
+  if (this.messageType === "image") {
+    if (!this.image || !this.image.url || !this.image.publicId) {
+      return next(new Error("Image message must include image url and publicId"));
+    }
+  } else {
+    if (!this.content || !this.content.trim()) {
+      return next(new Error("Message content cannot be empty"));
+    }
+  }
+  next();
+});
+
 messageSchema.index({ conversation: 1, createdAt: -1 });
 // Efficiently find messages not yet delivered/read for a given conversation
 messageSchema.index({ conversation: 1, deliveredTo: 1 });
 messageSchema.index({ conversation: 1, readBy: 1 });
 messageSchema.index({ replyTo: 1 });
+messageSchema.index(
+  { conversation: 1, sender: 1, clientMessageId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMessageId: { $type: "string" } },
+  }
+);
 
 module.exports = mongoose.model("Message", messageSchema);
